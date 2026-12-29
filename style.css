@@ -1,0 +1,23 @@
+#chat .sop-original {
+    margin: 0.35em 0 0.9em;
+    padding: 0.4em 0.75em;
+    border-left: 3px solid var(--SmartThemeQuoteColor);
+    border-radius: 0 6px 6px 0;
+    background: color-mix(in srgb, var(--SmartThemeBodyColor) 7%, transparent);
+    font-size: var(--sop-font-size, 90%);
+    overflow-wrap: anywhere;
+}
+
+#chat .sop-original .sop-line + .sop-line {
+    margin-top: 0.6em;
+}
+
+#chat .sop-original .sop-label {
+    margin-bottom: 0.4em;
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+#chat .mes_text .sop-open {
+    margin-bottom: 0;
+}
