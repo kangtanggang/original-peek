@@ -21,22 +21,46 @@ const defaultSettings = Object.freeze({
 
 /** Pairing per rendered message; entries vanish together with the element. */
 const cache = new WeakMap();
+const openBlocks = new WeakMap();
+let converter;
 
 function getSettings() {
     const { extensionSettings } = SillyTavern.getContext();
-    extensionSettings[MODULE_NAME] = { ...defaultSettings, ...extensionSettings[MODULE_NAME] };
-    return extensionSettings[MODULE_NAME];
+    const settings = extensionSettings[MODULE_NAME] ??= {};
+    for (const key in defaultSettings) settings[key] ??= defaultSettings[key];
+    return settings;
 }
 
-/** Copy of a block without nested blocks and without opened originals. */
-function ownContent(block) {
-    const copy = block.cloneNode(true);
-    // .custom-rs-o: Rosetta puts the original next to each translated line
-    copy.querySelectorAll(`${BLOCKS}, ul, ol, style, .${PEEK_CLASS}, .custom-rs-o`).forEach(el => el.remove());
-    return copy;
+const SKIP = `${BLOCKS}, ul, ol, style, script, template, svg, math, img, picture, video, audio,
+    iframe, object, embed, canvas, input, textarea, select, button, .${PEEK_CLASS}, .custom-rs-o`;
+const INLINE = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'del', 'code', 'mark', 'sub', 'sup', 'br', 'q']);
+
+// Only recreate basic inline tags, never attributes or media from a message.
+// With no destination this extracts the same text without building a copy.
+function ownContent(block, destination) {
+    if (!block.childElementCount) {
+        const text = block.textContent;
+        destination?.append(text);
+        return text;
+    }
+    let text = '';
+    for (const node of block.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            text += node.data;
+            destination?.append(node.data);
+        } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(SKIP)) {
+            let target = destination;
+            if (destination && INLINE.has(node.localName)) {
+                target = document.createElement(node.localName);
+                destination.append(target);
+            }
+            text += node.localName === 'br' ? ' ' : ownContent(node, target);
+        }
+    }
+    return text;
 }
 
-const cleanText = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+const cleanText = (el) => ownContent(el).replace(/\s+/g, ' ').trim();
 
 function kindOf(el) {
     if (/^H\d$/.test(el.tagName)) return 'h';
@@ -47,8 +71,8 @@ function kindOf(el) {
 function collectBlocks(root) {
     const all = [];
     for (const el of root.querySelectorAll(BLOCKS)) {
-        if (el.closest(`.${PEEK_CLASS}`)) continue;
-        const text = cleanText(ownContent(el));
+        if (el.closest(`.${PEEK_CLASS}, .custom-rs-o, svg, math, video, audio, object, button`)) continue;
+        const text = cleanText(el);
         if (!text) continue;
         const widget = el.closest(WIDGETS);
         all.push({ el, text, kind: kindOf(el), inWidget: !!widget && widget !== root && root.contains(widget) });
@@ -58,24 +82,50 @@ function collectBlocks(root) {
     return story.length ? story : all;
 }
 
-function renderOriginal(message, messageId) {
-    const { messageFormatting, substituteParams } = SillyTavern.getContext();
-    const text = substituteParams(message.mes, undefined, message.name);
-    const template = document.createElement('template'); // inert: loads no images, runs nothing
-    template.innerHTML = messageFormatting(text, message.name, message.is_system, message.is_user, messageId, {}, false);
-    const root = document.createElement('div');
-    root.append(template.content);
-    return root;
+function renderOriginal(text) {
+    // The host's formatter can evaluate macros even when displaying message zero.
+    // Use its Markdown library in isolation and keep untrusted HTML in an inert template.
+    const Converter = SillyTavern.libs?.showdown?.Converter;
+    if (Converter && !text.includes('{{')) {
+        try {
+            converter ??= new Converter({
+                simpleLineBreaks: true, literalMidWordUnderscores: true,
+                strikethrough: true, underline: true, tables: true,
+            });
+            const template = document.createElement('template');
+            template.innerHTML = converter.makeHtml(text);
+            const blocks = collectBlocks(template.content);
+            if (blocks.length) return blocks;
+            const content = cleanText(template.content);
+            return content ? [{ el: template.content, text: content, kind: 'p' }] : [];
+        } catch {
+            // A Markdown conversion failure must still allow a plain-text preview.
+        }
+    }
+    const root = document.createDocumentFragment();
+    for (const paragraph of text.replace(/\r\n?/g, '\n').split(/\n(?:[ \t]*\n)+/)) {
+        const p = document.createElement('p');
+        for (const line of paragraph.split('\n')) {
+            if (p.hasChildNodes()) p.append(document.createElement('br'));
+            p.append(line);
+        }
+        root.append(p);
+    }
+    return collectBlocks(root);
 }
 
-function getPairing(textElement, message, messageId) {
+function getPairing(textElement, message) {
     const shown = message.extra.display_text;
     const cached = cache.get(textElement);
-    if (cached && cached.mes === message.mes && cached.shown === shown && cached.blocks[0]?.el.isConnected) {
-        return cached;
-    }
+    // Only inspect the clicked message. Translators can replace a single paragraph
+    // or change its text in place without touching display_text.
     const blocks = collectBlocks(textElement);
-    const originals = collectBlocks(renderOriginal(message, messageId));
+    if (cached && cached.mes === message.mes && cached.shown === shown
+        && cached.blocks.length === blocks.length && blocks.every((b, i) => {
+            const old = cached.blocks[i];
+            return old.el === b.el && old.text === b.text && old.kind === b.kind;
+        })) return cached;
+    const originals = cached?.mes === message.mes ? cached.originals : renderOriginal(message.mes);
     const pairing = { mes: message.mes, shown, blocks, originals, map: alignParagraphs(blocks, originals) };
     cache.set(textElement, pairing);
     return pairing;
@@ -93,22 +143,28 @@ function buildPeek(originals, label) {
     for (const { el } of originals) {
         const line = document.createElement('div');
         line.className = 'sop-line';
-        line.append(...ownContent(el).childNodes);
+        ownContent(el, line);
         peek.append(line);
     }
     return peek;
 }
 
-function toggle(textElement, block, message, messageId) {
+function closePeek(peek) {
+    openBlocks.get(peek)?.classList.remove(OPEN_CLASS);
+    openBlocks.delete(peek);
+    peek.remove();
+}
+
+function toggle(textElement, block, message) {
     const inside = block.tagName === 'LI' || block.tagName === 'BLOCKQUOTE';
     const existing = inside ? block.querySelector(`:scope > .${PEEK_CLASS}`) : block.nextElementSibling;
     if (existing?.classList.contains(PEEK_CLASS)) {
-        existing.remove();
-        block.classList.remove(OPEN_CLASS);
-        return;
+        const sameBlock = openBlocks.get(existing) === block;
+        closePeek(existing);
+        if (sameBlock) return;
     }
 
-    const { blocks, originals, map } = getPairing(textElement, message, messageId);
+    const { blocks, originals, map } = getPairing(textElement, message);
     const index = blocks.findIndex(b => b.el === block);
     if (index < 0 || !originals.length) return;
 
@@ -118,6 +174,8 @@ function toggle(textElement, block, message, messageId) {
     if (chosen.map(o => o.text).join(' ') === blocks[index].text) return;
 
     const peek = buildPeek(chosen, matched ? '' : '메시지 원문 전체');
+    if (message.is_user) peek.dataset.sopUser = 'true';
+    openBlocks.set(peek, block);
     if (inside) block.append(peek);
     else block.after(peek);
     block.classList.add(OPEN_CLASS);
@@ -140,18 +198,19 @@ function onChatClick(event) {
     // Message picking mode (delete): the click selects the message.
     if (messageElement?.querySelector('.del_checkbox')?.offsetParent) return;
 
-    const messageId = Number(messageElement?.getAttribute('mesid'));
+    if (!messageElement?.hasAttribute('mesid')) return;
+    const messageId = Number(messageElement.getAttribute('mesid'));
     const message = SillyTavern.getContext().chat[messageId];
     const shown = message?.extra?.display_text;
-    if (typeof shown !== 'string' || !shown || shown === message.mes) return;
+    if (typeof message?.mes !== 'string' || typeof shown !== 'string' || !shown || shown === message.mes) return;
     if (message.is_user && !settings.userMessages) return;
 
-    toggle(textElement, block, message, messageId);
+    toggle(textElement, block, message);
 }
 
-function closeAll() {
-    document.querySelectorAll(`#chat .${PEEK_CLASS}`).forEach(el => el.remove());
-    document.querySelectorAll(`#chat .${OPEN_CLASS}`).forEach(el => el.classList.remove(OPEN_CLASS));
+function closeAll(userOnly = false) {
+    const filter = userOnly ? '[data-sop-user]' : '';
+    document.querySelectorAll(`#chat .${PEEK_CLASS}${filter}`).forEach(closePeek);
 }
 
 function applyFontSize() {
@@ -198,7 +257,10 @@ function createSettingsUI() {
     });
 
     byId('user').checked = settings.userMessages;
-    byId('user').addEventListener('change', (e) => save('userMessages', e.target.checked));
+    byId('user').addEventListener('change', (e) => {
+        save('userMessages', e.target.checked);
+        if (!e.target.checked) closeAll(true);
+    });
 
     byId('size').value = settings.fontSize;
     byId('size_value').textContent = settings.fontSize;
