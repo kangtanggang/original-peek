@@ -1,184 +1,167 @@
 // Tap a translated paragraph to unfold its original text.
 // Reads message.mes and message.extra.display_text only; chat data is never changed.
-import { alignParagraphs } from './align.js';
+import { findLine, keyOf, pairTexts } from './align.js';
 
 const MODULE_NAME = 'st_original_peek';
 const PEEK_CLASS = 'sop-original';
-const OPEN_CLASS = 'sop-open';
 
 const BLOCKS = 'p, li, blockquote, h1, h2, h3, h4, h5, h6';
-// Status windows, tables and folds: their text is not story paragraphs.
-const WIDGETS = 'details, table, pre, div[class], div[style]';
-// Anything with a click behaviour of its own.
-const INTERACTIVE = 'a, button, input, textarea, select, label, summary, img, video, audio, iframe, '
-    + 'code, pre, [onclick], [role="button"], [contenteditable="true"], .menu_button';
+// Anything with a click behaviour of its own, or whose text is not story text.
+const IGNORED = 'a, button, input, textarea, select, label, summary, details, table, img, video, audio, iframe, '
+    + 'code, pre, [onclick], [role="button"], [contenteditable="true"], .menu_button, sup[class*="nrt-"]';
 
 const defaultSettings = Object.freeze({
     enabled: true,
     userMessages: true,
+    restoreCards: true,
     fontSize: 90,
 });
 
-/** Pairing per rendered message; entries vanish together with the element. */
+/** Paired lines per message; recomputed when either text changes. */
 const cache = new WeakMap();
-const openBlocks = new WeakMap();
-let converter;
 
 function getSettings() {
     const { extensionSettings } = SillyTavern.getContext();
-    const settings = extensionSettings[MODULE_NAME] ??= {};
-    for (const key in defaultSettings) settings[key] ??= defaultSettings[key];
-    return settings;
+    extensionSettings[MODULE_NAME] = { ...defaultSettings, ...extensionSettings[MODULE_NAME] };
+    return extensionSettings[MODULE_NAME];
 }
 
-const SKIP = `${BLOCKS}, ul, ol, style, script, template, svg, math, img, picture, video, audio,
-    iframe, object, embed, canvas, input, textarea, select, button, .${PEEK_CLASS}, .custom-rs-o`;
-const INLINE = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'del', 'code', 'mark', 'sub', 'sup', 'br', 'q']);
-
-// Only recreate basic inline tags, never attributes or media from a message.
-// With no destination this extracts the same text without building a copy.
-function ownContent(block, destination) {
-    if (!block.childElementCount) {
-        const text = block.textContent;
-        destination?.append(text);
-        return text;
-    }
-    let text = '';
-    for (const node of block.childNodes) {
-        if (node.nodeType === Node.TEXT_NODE) {
-            text += node.data;
-            destination?.append(node.data);
-        } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(SKIP)) {
-            let target = destination;
-            if (destination && INLINE.has(node.localName)) {
-                target = document.createElement(node.localName);
-                destination.append(target);
-            }
-            text += node.localName === 'br' ? ' ' : ownContent(node, target);
-        }
-    }
-    return text;
-}
-
-const cleanText = (el) => ownContent(el).replace(/\s+/g, ' ').trim();
-
-function kindOf(el) {
-    if (/^H\d$/.test(el.tagName)) return 'h';
-    if (el.tagName === 'LI') return 'li';
-    return el.closest('blockquote') ? 'quote' : 'p';
-}
-
-function collectBlocks(root) {
-    const all = [];
-    for (const el of root.querySelectorAll(BLOCKS)) {
-        if (el.closest(`.${PEEK_CLASS}, .custom-rs-o, svg, math, video, audio, object, button`)) continue;
-        const text = cleanText(el);
-        if (!text) continue;
-        const widget = el.closest(WIDGETS);
-        all.push({ el, text, kind: kindOf(el), inWidget: !!widget && widget !== root && root.contains(widget) });
-    }
-    const story = all.filter(b => !b.inWidget);
-    // Some cards wrap the whole reply in a styled box; then use what is inside it.
-    return story.length ? story : all;
-}
-
-function renderOriginal(text) {
-    // The host's formatter can evaluate macros even when displaying message zero.
-    // Use its Markdown library in isolation and keep untrusted HTML in an inert template.
-    const Converter = SillyTavern.libs?.showdown?.Converter;
-    if (Converter && !text.includes('{{')) {
-        try {
-            converter ??= new Converter({
-                simpleLineBreaks: true, literalMidWordUnderscores: true,
-                strikethrough: true, underline: true, tables: true,
-            });
-            const template = document.createElement('template');
-            template.innerHTML = converter.makeHtml(text);
-            const blocks = collectBlocks(template.content);
-            if (blocks.length) return blocks;
-            const content = cleanText(template.content);
-            return content ? [{ el: template.content, text: content, kind: 'p' }] : [];
-        } catch {
-            // A Markdown conversion failure must still allow a plain-text preview.
-        }
-    }
-    const root = document.createDocumentFragment();
-    for (const paragraph of text.replace(/\r\n?/g, '\n').split(/\n(?:[ \t]*\n)+/)) {
-        const p = document.createElement('p');
-        for (const line of paragraph.split('\n')) {
-            if (p.hasChildNodes()) p.append(document.createElement('br'));
-            p.append(line);
-        }
-        root.append(p);
-    }
-    return collectBlocks(root);
-}
-
-function getPairing(textElement, message) {
+function getLines(message) {
+    const { mes } = message;
     const shown = message.extra.display_text;
-    const cached = cache.get(textElement);
-    // Only inspect the clicked message. Translators can replace a single paragraph
-    // or change its text in place without touching display_text.
-    const blocks = collectBlocks(textElement);
-    if (cached && cached.mes === message.mes && cached.shown === shown
-        && cached.blocks.length === blocks.length && blocks.every((b, i) => {
-            const old = cached.blocks[i];
-            return old.el === b.el && old.text === b.text && old.kind === b.kind;
-        })) return cached;
-    const originals = cached?.mes === message.mes ? cached.originals : renderOriginal(message.mes);
-    const pairing = { mes: message.mes, shown, blocks, originals, map: alignParagraphs(blocks, originals) };
-    cache.set(textElement, pairing);
-    return pairing;
+    let entry = cache.get(message);
+    if (!entry || entry.mes !== mes || entry.shown !== shown) {
+        entry = { mes, shown, lines: pairTexts(fillNames(shown, message), fillNames(mes, message)) };
+        cache.set(message, entry);
+    }
+    return entry.lines;
 }
 
-function buildPeek(originals, label) {
+/** Only the names: running other macros again could roll dice or change variables. */
+function fillNames(text, message) {
+    const { name1, name2 } = SillyTavern.getContext();
+    return text
+        .replace(/\{\{user\}\}/gi, () => name1 ?? '')
+        .replace(/\{\{char\}\}/gi, () => (message.is_user ? name2 : message.name) ?? '');
+}
+
+const isPeek = (node) => node?.nodeType === Node.ELEMENT_NODE && node.classList.contains(PEEK_CLASS);
+
+/** The lines of a block: its nodes between line breaks, without nested blocks and opened originals. */
+function segmentsOf(block) {
+    const segments = [];
+    let nodes = [];
+    const close = (end) => {
+        if (nodes.some(node => keyOf(node.textContent))) segments.push({ block, nodes, end });
+        nodes = [];
+    };
+    for (const node of block.childNodes) {
+        if (isPeek(node)) continue;
+        if (node.nodeType === Node.ELEMENT_NODE && node.matches(`${BLOCKS}, ul, ol, div`)) close(nodes.at(-1));
+        else if (node.nodeName === 'BR') close(node);
+        else nodes.push(node);
+    }
+    close(nodes.at(-1));
+    return segments;
+}
+
+function textOf({ nodes }) {
+    return nodes.map(node => {
+        if (node.nodeType !== Node.ELEMENT_NODE) return node.textContent;
+        const copy = node.cloneNode(true);
+        copy.querySelectorAll('sup[class*="nrt-"]').forEach(el => el.remove());
+        return copy.matches('sup[class*="nrt-"]') ? '' : copy.textContent;
+    }).join('');
+}
+
+/** The line that was clicked: by element, else by the nearest line on screen. */
+function clickedSegment(segments, event) {
+    if (segments.length < 2) return segments[0];
+    const byElement = segments.find(({ nodes }) => nodes.some(node => node.contains(event.target)));
+    if (byElement) return byElement;
+    let nearest = null;
+    let distance = Infinity;
+    for (const segment of segments) {
+        const range = document.createRange();
+        range.setStartBefore(segment.nodes[0]);
+        range.setEndAfter(segment.nodes.at(-1));
+        for (const { top, bottom } of range.getClientRects()) {
+            const gap = Math.max(top - event.clientY, event.clientY - bottom, 0);
+            if (gap < distance) [nearest, distance] = [segment, gap];
+        }
+    }
+    return nearest;
+}
+
+/** How many equal lines come before this one, to tell repeated lines apart. */
+function occurrence(textElement, segment, key) {
+    let count = 0;
+    for (const block of textElement.querySelectorAll(`${BLOCKS}, div`)) {
+        if (block.closest(`.${PEEK_CLASS}`)) continue;
+        for (const other of segmentsOf(block)) {
+            if (other.nodes[0] === segment.nodes[0]) return count;
+            if (keyOf(textOf(other)) === key) count++;
+        }
+    }
+    return 0;
+}
+
+/** Text with the usual chat markup (*italic*, **bold**, "speech"), built without HTML parsing. */
+function appendMarkup(parent, text) {
+    const markup = /\*\*(.+?)\*\*|\*(.+?)\*|(".+?"|“.+?”)/g;
+    let last = 0;
+    for (const match of text.matchAll(markup)) {
+        parent.append(text.slice(last, match.index));
+        const [, bold, italic, speech] = match;
+        const element = document.createElement(bold ? 'strong' : italic ? 'em' : 'q');
+        if (speech) {
+            element.append(speech[0]);
+            appendMarkup(element, speech.slice(1, -1));
+            element.append(speech.at(-1));
+        } else {
+            appendMarkup(element, bold ?? italic);
+        }
+        parent.append(element);
+        last = match.index + match[0].length;
+    }
+    parent.append(text.slice(last));
+}
+
+function buildPeek({ original, guess }) {
     const peek = document.createElement('div');
     peek.className = PEEK_CLASS;
-    if (label) {
+    if (guess) {
         const caption = document.createElement('div');
         caption.className = 'sop-label';
-        caption.textContent = label;
+        caption.textContent = '짝을 찾지 못해 비슷한 위치의 원문을 보여줍니다';
         peek.append(caption);
     }
-    for (const { el } of originals) {
+    for (const text of original) {
         const line = document.createElement('div');
         line.className = 'sop-line';
-        ownContent(el, line);
+        appendMarkup(line, text);
         peek.append(line);
     }
     return peek;
 }
 
-function closePeek(peek) {
-    openBlocks.get(peek)?.classList.remove(OPEN_CLASS);
-    openBlocks.delete(peek);
-    peek.remove();
-}
+function toggle(textElement, block, message, event) {
+    const segments = segmentsOf(block);
+    const segment = clickedSegment(segments, event);
+    if (!segment) return;
 
-function toggle(textElement, block, message) {
-    const inside = block.tagName === 'LI' || block.tagName === 'BLOCKQUOTE';
-    const existing = inside ? block.querySelector(`:scope > .${PEEK_CLASS}`) : block.nextElementSibling;
-    if (existing?.classList.contains(PEEK_CLASS)) {
-        const sameBlock = openBlocks.get(existing) === block;
-        closePeek(existing);
-        if (sameBlock) return;
+    // A one-line paragraph gets its original below it, a line of a longer one inside, after its break.
+    const anchor = segments.length === 1 && /^(P|H\d)$/.test(block.tagName) ? block : segment.end;
+    if (isPeek(anchor.nextSibling)) {
+        anchor.nextSibling.remove();
+        return;
     }
 
-    const { blocks, originals, map } = getPairing(textElement, message);
-    const index = blocks.findIndex(b => b.el === block);
-    if (index < 0 || !originals.length) return;
-
-    const matched = map[index];
-    const chosen = matched ? matched.map(i => originals[i]) : originals;
-    // Nothing to add when the original is already on screen (e.g. toggled by the translator).
-    if (chosen.map(o => o.text).join(' ') === blocks[index].text) return;
-
-    const peek = buildPeek(chosen, matched ? '' : '메시지 원문 전체');
-    if (message.is_user) peek.dataset.sopUser = 'true';
-    openBlocks.set(peek, block);
-    if (inside) block.append(peek);
-    else block.after(peek);
-    block.classList.add(OPEN_CLASS);
+    const text = textOf(segment);
+    const line = findLine(getLines(message), text, occurrence(textElement, segment, keyOf(text)));
+    // No such line in the translation: decoration, or the original is on screen already.
+    if (!line || line.original.map(keyOf).join('') === line.key) return;
+    anchor.after(buildPeek(line));
 }
 
 function onChatClick(event) {
@@ -186,31 +169,70 @@ function onChatClick(event) {
     if (!settings.enabled || event.defaultPrevented || !(event.target instanceof Element)) return;
 
     const textElement = event.target.closest('.mes_text');
-    const block = event.target.closest(BLOCKS);
-    if (!textElement || !block || !textElement.contains(block)) return;
-    if (event.target.closest(`.${PEEK_CLASS}`)) return;
+    if (!textElement || event.target === textElement || event.target.closest(`.${PEEK_CLASS}`)) return;
+    // Regexes may put speech in boxes of their own, hence div
+    const block = event.target.closest(`${BLOCKS}, div`);
+    if (!block || block === textElement || !textElement.contains(block)) return;
 
-    const interactive = event.target.closest(INTERACTIVE);
-    if (interactive && textElement.contains(interactive)) return;
+    const ignored = event.target.closest(IGNORED);
+    if (ignored && textElement.contains(ignored)) return;
     if (!window.getSelection()?.isCollapsed) return;
 
     const messageElement = textElement.closest('.mes');
     // Message picking mode (delete): the click selects the message.
     if (messageElement?.querySelector('.del_checkbox')?.offsetParent) return;
 
-    if (!messageElement?.hasAttribute('mesid')) return;
-    const messageId = Number(messageElement.getAttribute('mesid'));
-    const message = SillyTavern.getContext().chat[messageId];
+    const message = SillyTavern.getContext().chat[Number(messageElement?.getAttribute('mesid'))];
     const shown = message?.extra?.display_text;
-    if (typeof message?.mes !== 'string' || typeof shown !== 'string' || !shown || shown === message.mes) return;
+    if (typeof shown !== 'string' || !shown || shown === message.mes) return;
     if (message.is_user && !settings.userMessages) return;
 
-    toggle(textElement, block, message);
+    toggle(textElement, block, message, event);
 }
 
-function closeAll(userOnly = false) {
-    const filter = userOnly ? '[data-sop-user]' : '';
-    document.querySelectorAll(`#chat .${PEEK_CLASS}${filter}`).forEach(closePeek);
+// --- Tavern Helper cards ---
+// Translators redraw a message without telling Tavern Helper, so its HTML cards fall back to
+// plain code blocks. Notice such code blocks and ask Tavern Helper to draw that message again.
+const TH_RENDER_EVENT = 'TH_REQUEST_RENDER_MESSAGE';
+const REDRAW_DELAY = 150;
+const redrawn = new Set();
+/** Code blocks already reported; Tavern Helper may leave some alone on purpose (render depth). */
+const requested = new WeakSet();
+let redrawTimer;
+
+// Same test Tavern Helper uses to recognise a card.
+const isCard = (pre) => ['html>', '<head>', '<body'].some(tag => pre.textContent.includes(tag));
+
+function restoreCards() {
+    redrawTimer = undefined;
+    const { chat, eventSource } = SillyTavern.getContext();
+    const generating = !!document.body.dataset.generating;
+    for (const textElement of redrawn) {
+        if (!textElement.isConnected) continue;
+        const messageId = Number(textElement.closest('.mes')?.getAttribute('mesid'));
+        // A reply still being written gets its normal render event when it ends.
+        if (generating && messageId === chat.length - 1) continue;
+        const cards = [...textElement.querySelectorAll('pre')]
+            .filter(pre => !requested.has(pre) && !pre.closest('.TH-render') && isCard(pre));
+        if (!cards.length) continue;
+        cards.forEach(pre => requested.add(pre));
+        eventSource.emit(TH_RENDER_EVENT, messageId);
+    }
+    redrawn.clear();
+}
+
+function watchRedraws(chatElement) {
+    new MutationObserver((records) => {
+        if (!getSettings().restoreCards) return;
+        for (const { target } of records) {
+            if (target.classList?.contains('mes_text')) redrawn.add(target);
+        }
+        if (redrawn.size && !redrawTimer) redrawTimer = setTimeout(restoreCards, REDRAW_DELAY);
+    }).observe(chatElement, { childList: true, subtree: true });
+}
+
+function closeAll(within = '#chat') {
+    document.querySelectorAll(`${within} .${PEEK_CLASS}`).forEach(el => el.remove());
 }
 
 function applyFontSize() {
@@ -234,6 +256,10 @@ function createSettingsUI() {
                 <label class="checkbox_label">
                     <input id="${MODULE_NAME}_user" type="checkbox" />
                     <span>내 메시지에도 적용 (AI에 전달된 글 보기)</span>
+                </label>
+                <label class="checkbox_label">
+                    <input id="${MODULE_NAME}_cards" type="checkbox" />
+                    <span>번역 후 태번헬퍼 꾸밈 화면 복구</span>
                 </label>
                 <label for="${MODULE_NAME}_size">원문 글자 크기 (<span id="${MODULE_NAME}_size_value"></span>%)</label>
                 <input id="${MODULE_NAME}_size" type="range" min="70" max="120" step="5" />
@@ -259,8 +285,11 @@ function createSettingsUI() {
     byId('user').checked = settings.userMessages;
     byId('user').addEventListener('change', (e) => {
         save('userMessages', e.target.checked);
-        if (!e.target.checked) closeAll(true);
+        if (!e.target.checked) closeAll('#chat .mes[is_user="true"]');
     });
+
+    byId('cards').checked = settings.restoreCards;
+    byId('cards').addEventListener('change', (e) => save('restoreCards', e.target.checked));
 
     byId('size').value = settings.fontSize;
     byId('size_value').textContent = settings.fontSize;
@@ -275,6 +304,8 @@ function createSettingsUI() {
     createSettingsUI();
     applyFontSize();
     // One listener for the whole chat: cost does not grow with chat length.
-    document.getElementById('chat').addEventListener('click', onChatClick);
+    const chatElement = document.getElementById('chat');
+    chatElement.addEventListener('click', onChatClick);
+    watchRedraws(chatElement);
     console.log(`[${MODULE_NAME}] Loaded`);
 })();
