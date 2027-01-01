@@ -160,21 +160,75 @@ function likeness(a, b) {
     return 2 * common / (a.length + b.length - 2);
 }
 
-/** Finds the stored line a rendered text comes from. nth: which one, when several lines are equal. */
-export function findLine(lines, renderedText, nth = 0) {
+/**
+ * The stored lines a rendered text may come from: all lines equal to it, else those most alike.
+ * @returns {{found: object[], exact: boolean}} more than one when lines are equally good
+ */
+export function findLines(lines, renderedText) {
     const key = keyOf(renderedText);
-    if (!key) return null;
+    if (!key) return { found: [], exact: false };
     const same = lines.filter(line => line.key === key);
-    if (same.length) return same[Math.min(nth, same.length - 1)];
-    // A display regex may have added, removed or replaced words: take the line most alike
-    let found = null;
+    if (same.length) return { found: same, exact: true };
+    // A display regex may have added, removed or replaced words: take the lines most alike
+    let found = [];
     let score = MIN_LIKENESS;
     for (const line of lines) {
         const value = likeness(key, line.key);
-        if (value > score) [found, score] = [line, value];
+        if (value > score) [found, score] = [[line], value];
+        else if (found.length && value === score) found.push(line);
     }
-    return found;
+    return { found, exact: false };
 }
+
+/** Of several equal lines, the nth one. */
+export const nthOf = (found, nth) => found[Math.min(nth, found.length - 1)];
+
+/** Looks up rendered texts only when asked for, each once. */
+function lookup(lines, texts) {
+    const keys = texts.map(keyOf);
+    const results = [];
+    const get = (i) => results[i] ??= findLines(lines, texts[i]);
+    /** Place of a text that can only be one line, else -1. */
+    const surePlace = (i) => {
+        const { found, exact } = get(i);
+        if (found.length === 1) return lines.indexOf(found[0]);
+        if (!exact || keys.filter(key => key === keys[i]).length !== found.length) return -1;
+        return lines.indexOf(found[keys.slice(0, i).filter(key => key === keys[i]).length]);
+    };
+    return { keys, get, surePlace };
+}
+
+const isTranslated = (line) => line.original.map(keyOf).join('') !== line.key;
+
+/** Chooses between equally good lines: by the known texts around it, else by order of appearance. */
+function choose(lines, index, { keys, get, surePlace }) {
+    const { found } = get(index);
+    let first = index - 1;
+    while (first >= 0 && surePlace(first) < 0) first--;
+    let last = index + 1;
+    while (last < keys.length && surePlace(last) < 0) last++;
+    const before = first < 0 ? -1 : surePlace(first);
+    const after = last < keys.length ? surePlace(last) : lines.length;
+
+    const inside = found.filter(line => lines.indexOf(line) > before && lines.indexOf(line) < after);
+    if (inside.length === 1) return inside[0];
+    // As many texts as stored lines between the known ones: they belong together one by one
+    const between = lines.slice(before + 1, Math.max(before + 1, after)).filter(isTranslated);
+    const counterpart = between[index - first - 1];
+    if (between.length === last - first - 1 && inside.includes(counterpart)) return counterpart;
+
+    const left = inside.length ? inside : found;
+    // Order only tells repeats of one line apart, not different lines that happen to be as much alike
+    if (left.some(line => line.key !== left[0].key)) return left[0];
+    let nth = 0;
+    for (let i = inside.length ? first + 1 : 0; i < index; i++) {
+        if (get(i).found.includes(left[0])) nth++;
+    }
+    return nthOf(left, nth);
+}
+
+/** Chooses the line for a text that findLines() gives several equally alike lines for. */
+export const chooseLine = (lines, texts, index) => choose(lines, index, lookup(lines, texts));
 
 /**
  * Finds a line by its place, for a text too changed to be recognised: the texts right before and
@@ -182,21 +236,20 @@ export function findLine(lines, renderedText, nth = 0) {
  * @param {string[]} texts all rendered lines of the message, in order
  */
 export function locateLine(lines, texts, index) {
-    const seen = new Map();
-    const places = texts.map(text => {
-        const key = keyOf(text);
-        const nth = seen.get(key) ?? 0;
-        seen.set(key, nth + 1);
-        return lines.indexOf(findLine(lines, text, nth));
-    });
-    if (places[index] >= 0) return null;
-    const before = index === 0 ? -1 : places[index - 1];
-    const after = index === texts.length - 1 ? lines.length : places[index + 1];
+    const known = lookup(lines, texts);
+    const placeOf = (i) => {
+        const { found, exact } = known.get(i);
+        if (!found.length) return -1;
+        if (!exact) return lines.indexOf(found.length > 1 ? choose(lines, i, known) : found[0]);
+        return lines.indexOf(nthOf(found, known.keys.slice(0, i).filter(key => key === known.keys[i]).length));
+    };
+    if (placeOf(index) >= 0) return null;
+    const before = index === 0 ? -1 : placeOf(index - 1);
+    const after = index === texts.length - 1 ? lines.length : placeOf(index + 1);
     if ((index > 0 && before < 0) || after < 0) return null;
 
     // Untranslated lines (status data, choices) may be hidden or drawn as a card: not a candidate
-    const between = lines.slice(before + 1, after)
-        .filter(line => line.original.map(keyOf).join('') !== line.key);
+    const between = lines.slice(before + 1, after).filter(isTranslated);
     if (between.length !== 1) return null;
     // The original itself is on screen
     const key = keyOf(texts[index]);

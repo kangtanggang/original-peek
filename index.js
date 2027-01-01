@@ -1,9 +1,10 @@
 // Tap a translated paragraph to unfold its original text.
 // Reads message.mes and message.extra.display_text only; chat data is never changed.
-import { findLine, keyOf, locateLine, pairTexts } from './align.js';
+import { chooseLine, findLines, keyOf, locateLine, nthOf, pairTexts } from './align.js';
 
 const MODULE_NAME = 'st_original_peek';
 const PEEK_CLASS = 'sop-original';
+const CLICKABLE_CLASS = 'sop-clickable';
 
 const BLOCKS = 'p, li, blockquote, h1, h2, h3, h4, h5, h6';
 // Anything with a click behaviour of its own, or whose text is not story text.
@@ -104,20 +105,26 @@ function allSegments(textElement) {
 function lineFor(textElement, segment, message) {
     const lines = getLines(message);
     const text = textOf(segment);
+    const { found, exact } = findLines(lines, text);
+    if (found.length === 1) return found[0];
+
     const all = allSegments(textElement);
     const isClicked = (other) => other.nodes[0] === segment.nodes[0];
-
-    // Equal lines before this one tell repeated lines apart
-    const earlier = all.slice(0, Math.max(0, all.findIndex(isClicked)));
-    const found = findLine(lines, text, earlier.filter(other => keyOf(textOf(other)) === keyOf(text)).length);
-    if (found) return found;
+    if (exact) {
+        // Equal lines before this one tell repeated lines apart
+        const earlier = all.slice(0, Math.max(0, all.findIndex(isClicked)));
+        return nthOf(found, earlier.filter(other => keyOf(textOf(other)) === keyOf(text)).length);
+    }
 
     const story = all.filter(({ block }) => {
         const ignored = block.closest(IGNORED);
         return !ignored || !textElement.contains(ignored);
     });
     const index = story.findIndex(isClicked);
-    const located = index < 0 ? null : locateLine(lines, story.map(textOf), index);
+    if (index < 0) return found[0] ?? null;
+    const texts = story.map(textOf);
+    if (found.length) return chooseLine(lines, texts, index);
+    const located = locateLine(lines, texts, index);
     return located && { ...located, located: true };
 }
 
@@ -160,7 +167,14 @@ function buildPeek({ original, guess, located }) {
     return peek;
 }
 
-function toggle(textElement, block, message, event) {
+/** What a click on a segment opens, or null. */
+function originalFor(textElement, segment, message) {
+    const line = lineFor(textElement, segment, message);
+    // No such line in the translation: decoration, or the original is on screen already.
+    return !line || line.original.map(keyOf).join('') === line.key ? null : line;
+}
+
+function toggle({ textElement, block, message }, event) {
     const segments = segmentsOf(block);
     const segment = clickedSegment(segments, event);
     if (!segment) return;
@@ -172,36 +186,66 @@ function toggle(textElement, block, message, event) {
         return;
     }
 
-    const line = lineFor(textElement, segment, message);
-    // No such line in the translation: decoration, or the original is on screen already.
-    if (!line || line.original.map(keyOf).join('') === line.key) return;
-    anchor.after(buildPeek(line));
+    const line = originalFor(textElement, segment, message);
+    if (line) anchor.after(buildPeek(line));
 }
 
-function onChatClick(event) {
+/** The translated paragraph under the pointer, or null where clicks are left alone. */
+function targetOf(event) {
     const settings = getSettings();
-    if (!settings.enabled || event.defaultPrevented || !(event.target instanceof Element)) return;
+    if (!settings.enabled || !(event.target instanceof Element)) return null;
 
     const textElement = event.target.closest('.mes_text');
-    if (!textElement || event.target === textElement || event.target.closest(`.${PEEK_CLASS}`)) return;
+    if (!textElement || event.target === textElement || event.target.closest(`.${PEEK_CLASS}`)) return null;
     // Regexes may put speech in boxes of their own, hence div
     const block = event.target.closest(`${BLOCKS}, div`);
-    if (!block || block === textElement || !textElement.contains(block)) return;
+    if (!block || block === textElement || !textElement.contains(block)) return null;
 
     const ignored = event.target.closest(IGNORED);
-    if (ignored && textElement.contains(ignored)) return;
-    if (!window.getSelection()?.isCollapsed) return;
+    if (ignored && textElement.contains(ignored)) return null;
 
     const messageElement = textElement.closest('.mes');
     // Message picking mode (delete): the click selects the message.
-    if (messageElement?.querySelector('.del_checkbox')?.offsetParent) return;
+    if (messageElement?.querySelector('.del_checkbox')?.offsetParent) return null;
 
     const message = SillyTavern.getContext().chat[Number(messageElement?.getAttribute('mesid'))];
     const shown = message?.extra?.display_text;
-    if (typeof shown !== 'string' || !shown || shown === message.mes) return;
-    if (message.is_user && !settings.userMessages) return;
+    if (typeof shown !== 'string' || !shown || shown === message.mes) return null;
+    if (message.is_user && !settings.userMessages) return null;
 
-    toggle(textElement, block, message, event);
+    return { textElement, block, message };
+}
+
+function onChatClick(event) {
+    if (event.defaultPrevented || !window.getSelection()?.isCollapsed) return;
+    const target = targetOf(event);
+    if (target) toggle(target, event);
+}
+
+/** The line under the pointer; it is looked up once, when the pointer enters it. */
+let hovered = null;
+
+function clearHover() {
+    hovered?.block.classList.remove(CLICKABLE_CLASS);
+    hovered = null;
+}
+
+/** Shows the hand cursor where a click opens or closes an original. */
+function onChatHover(event) {
+    // Selecting text by dragging
+    if (event.buttons) return;
+    const target = targetOf(event);
+    if (!target) return clearHover();
+
+    const { textElement, block, message } = target;
+    if (hovered?.block === block && hovered.single) return;
+    const segments = segmentsOf(block);
+    const segment = clickedSegment(segments, event);
+    if (segment && hovered?.node === segment.nodes[0]) return;
+
+    clearHover();
+    hovered = { block, node: segment?.nodes[0], single: segments.length < 2 };
+    block.classList.toggle(CLICKABLE_CLASS, !!segment && !!originalFor(textElement, segment, message));
 }
 
 // --- Tavern Helper cards ---
@@ -317,9 +361,11 @@ function createSettingsUI() {
 (function init() {
     createSettingsUI();
     applyFontSize();
-    // One listener for the whole chat: cost does not grow with chat length.
+    // Listeners on the whole chat, not on each message: cost does not grow with chat length.
     const chatElement = document.getElementById('chat');
     chatElement.addEventListener('click', onChatClick);
+    chatElement.addEventListener('mousemove', onChatHover, { passive: true });
+    chatElement.addEventListener('mouseleave', clearHover);
     watchRedraws(chatElement);
     console.log(`[${MODULE_NAME}] Loaded`);
 })();
