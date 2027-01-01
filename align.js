@@ -11,6 +11,7 @@ const MOVES = [
 ];
 const SMOOTHING = 12; // keeps very short lines from dominating
 const BAND = 15;      // how far from the diagonal pairs are looked for
+const MIN_LIKENESS = 0.6; // below this a rendered text is not taken for a stored line
 const QUOTE = /["“”«»「」『』＂]/;
 
 /** Letters and digits only: the same for a stored line and its rendered form. */
@@ -88,6 +89,30 @@ function alignList(translated, original) {
 }
 
 /**
+ * Lines left untranslated (status data, choices) are the same on both sides. They are paired with
+ * each other first, so the story around them cannot take them.
+ */
+function splitAtSameLines(mine, theirs) {
+    const once = (list) => {
+        const places = new Map();
+        list.forEach(({ key }, i) => places.set(key, places.has(key) ? -1 : i));
+        return places;
+    };
+    const [here, there] = [once(mine), once(theirs)];
+    const blocks = [];
+    let i = 0;
+    let j = 0;
+    mine.forEach(({ key }, at) => {
+        const other = there.get(key) ?? -1;
+        if (here.get(key) < 0 || other < j) return;
+        blocks.push([mine.slice(i, at), theirs.slice(j, other)], [[mine[at]], [theirs[other]]]);
+        [i, j] = [at + 1, other + 1];
+    });
+    blocks.push([mine.slice(i), theirs.slice(j)]);
+    return blocks;
+}
+
+/**
  * @returns {{text: string, key: string, original: string[], guess: boolean}[]} The translated lines
  * in order, each with its original lines. guess: no counterpart was found, the nearest is given.
  */
@@ -102,7 +127,7 @@ export function pairTexts(translation, source) {
     const [a, b] = [joined(left), joined(right)];
     const straight = left.length === right.length
         && alignList(a, b).every((list, i) => list.length === 1 && list[0] === i);
-    const blocks = straight ? left.map((part, i) => [part, right[i]]) : [[left.flat(), lines]];
+    const blocks = straight ? left.map((part, i) => [part, right[i]]) : splitAtSameLines(left.flat(), lines);
 
     const result = blocks.flatMap(([mine, theirs]) => {
         const map = alignList(mine, theirs);
@@ -116,19 +141,66 @@ export function pairTexts(translation, source) {
     return result;
 }
 
+/** Share of letter pairs two keys have in common, 0 to 1. */
+function likeness(a, b) {
+    if (Math.min(a.length, b.length) < 2) return 0;
+    const pairs = new Map();
+    for (let i = 1; i < a.length; i++) {
+        const pair = a.slice(i - 1, i + 1);
+        pairs.set(pair, (pairs.get(pair) ?? 0) + 1);
+    }
+    let common = 0;
+    for (let i = 1; i < b.length; i++) {
+        const pair = b.slice(i - 1, i + 1);
+        const left = pairs.get(pair) ?? 0;
+        if (!left) continue;
+        common++;
+        pairs.set(pair, left - 1);
+    }
+    return 2 * common / (a.length + b.length - 2);
+}
+
 /** Finds the stored line a rendered text comes from. nth: which one, when several lines are equal. */
 export function findLine(lines, renderedText, nth = 0) {
     const key = keyOf(renderedText);
     if (!key) return null;
     const same = lines.filter(line => line.key === key);
     if (same.length) return same[Math.min(nth, same.length - 1)];
-    // A display regex may have added or removed a few characters
+    // A display regex may have added, removed or replaced words: take the line most alike
     let found = null;
-    let score = 0.6;
+    let score = MIN_LIKENESS;
     for (const line of lines) {
-        if (!line.key.includes(key) && !key.includes(line.key)) continue;
-        const closeness = Math.min(key.length, line.key.length) / Math.max(key.length, line.key.length);
-        if (closeness >= score) [found, score] = [line, closeness];
+        const value = likeness(key, line.key);
+        if (value > score) [found, score] = [line, value];
     }
     return found;
+}
+
+/**
+ * Finds a line by its place, for a text too changed to be recognised: the texts right before and
+ * after it are known (or it is the first or last), and one stored line is left between them.
+ * @param {string[]} texts all rendered lines of the message, in order
+ */
+export function locateLine(lines, texts, index) {
+    const seen = new Map();
+    const places = texts.map(text => {
+        const key = keyOf(text);
+        const nth = seen.get(key) ?? 0;
+        seen.set(key, nth + 1);
+        return lines.indexOf(findLine(lines, text, nth));
+    });
+    if (places[index] >= 0) return null;
+    const before = index === 0 ? -1 : places[index - 1];
+    const after = index === texts.length - 1 ? lines.length : places[index + 1];
+    if ((index > 0 && before < 0) || after < 0) return null;
+
+    // Untranslated lines (status data, choices) may be hidden or drawn as a card: not a candidate
+    const between = lines.slice(before + 1, after)
+        .filter(line => line.original.map(keyOf).join('') !== line.key);
+    if (between.length !== 1) return null;
+    // The original itself is on screen
+    const key = keyOf(texts[index]);
+    const original = keyOf(between[0].original.join(''));
+    if (original.includes(key) || likeness(key, original) > MIN_LIKENESS) return null;
+    return between[0];
 }

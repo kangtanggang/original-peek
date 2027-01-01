@@ -1,6 +1,6 @@
 // Tap a translated paragraph to unfold its original text.
 // Reads message.mes and message.extra.display_text only; chat data is never changed.
-import { findLine, keyOf, pairTexts } from './align.js';
+import { findLine, keyOf, locateLine, pairTexts } from './align.js';
 
 const MODULE_NAME = 'st_original_peek';
 const PEEK_CLASS = 'sop-original';
@@ -93,17 +93,32 @@ function clickedSegment(segments, event) {
     return nearest;
 }
 
-/** How many equal lines come before this one, to tell repeated lines apart. */
-function occurrence(textElement, segment, key) {
-    let count = 0;
-    for (const block of textElement.querySelectorAll(`${BLOCKS}, div`)) {
-        if (block.closest(`.${PEEK_CLASS}`)) continue;
-        for (const other of segmentsOf(block)) {
-            if (other.nodes[0] === segment.nodes[0]) return count;
-            if (keyOf(textOf(other)) === key) count++;
-        }
-    }
-    return 0;
+/** All lines of a message, in order. */
+function allSegments(textElement) {
+    return [...textElement.querySelectorAll(`${BLOCKS}, div`)]
+        .filter(block => !block.closest(`.${PEEK_CLASS}`))
+        .flatMap(segmentsOf);
+}
+
+/** The stored line behind a clicked one: by its text, else by its place between its neighbours. */
+function lineFor(textElement, segment, message) {
+    const lines = getLines(message);
+    const text = textOf(segment);
+    const all = allSegments(textElement);
+    const isClicked = (other) => other.nodes[0] === segment.nodes[0];
+
+    // Equal lines before this one tell repeated lines apart
+    const earlier = all.slice(0, Math.max(0, all.findIndex(isClicked)));
+    const found = findLine(lines, text, earlier.filter(other => keyOf(textOf(other)) === keyOf(text)).length);
+    if (found) return found;
+
+    const story = all.filter(({ block }) => {
+        const ignored = block.closest(IGNORED);
+        return !ignored || !textElement.contains(ignored);
+    });
+    const index = story.findIndex(isClicked);
+    const located = index < 0 ? null : locateLine(lines, story.map(textOf), index);
+    return located && { ...located, located: true };
 }
 
 /** Text with the usual chat markup (*italic*, **bold**, "speech"), built without HTML parsing. */
@@ -127,13 +142,13 @@ function appendMarkup(parent, text) {
     parent.append(text.slice(last));
 }
 
-function buildPeek({ original, guess }) {
+function buildPeek({ original, guess, located }) {
     const peek = document.createElement('div');
     peek.className = PEEK_CLASS;
-    if (guess) {
+    if (guess || located) {
         const caption = document.createElement('div');
         caption.className = 'sop-label';
-        caption.textContent = '짝을 찾지 못해 비슷한 위치의 원문을 보여줍니다';
+        caption.textContent = guess ? '짝을 찾지 못해 비슷한 위치의 원문을 보여줍니다' : '위치로 찾은 원문';
         peek.append(caption);
     }
     for (const text of original) {
@@ -157,8 +172,7 @@ function toggle(textElement, block, message, event) {
         return;
     }
 
-    const text = textOf(segment);
-    const line = findLine(getLines(message), text, occurrence(textElement, segment, keyOf(text)));
+    const line = lineFor(textElement, segment, message);
     // No such line in the translation: decoration, or the original is on screen already.
     if (!line || line.original.map(keyOf).join('') === line.key) return;
     anchor.after(buildPeek(line));
